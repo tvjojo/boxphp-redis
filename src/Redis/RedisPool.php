@@ -25,120 +25,124 @@ namespace BoxPHP\Redis\Redis;
 
 class RedisPool
 {
-    /** @var RedisInterface[] */
+    /** @var array<int, RedisInterface> */
     protected array $pool = [];
 
-    /** @var array 待使用连接 */
+    /** @var RedisInterface[] */
     protected array $available = [];
 
-    /** @var int 池中最大连接数 */
+    /** @var array<int, bool> */
+    protected array $leased = [];
     protected int $maxSize;
-
-    /** @var int 当前已创建连接数 */
     protected int $currentSize = 0;
-
-    /** @var array 连接配置 */
     protected array $config;
-
-    /** @var float 获取连接超时时间(秒) */
-    protected float $waitTimeout;
 
     public function __construct(array $config = [])
     {
         $this->config = $config;
-        $this->maxSize = $config['pool_max_size'] ?? 10;
-        $this->waitTimeout = $config['pool_wait_timeout'] ?? 3.0;
+        $this->maxSize = max(1, (int)($config['pool_max_size'] ?? 10));
     }
 
-    /**
-     * 获取一个连接
-     */
     public function get(): RedisInterface
     {
-        // 优先从可用池获取
-        while (!empty($this->available)) {
+        while ($this->available !== []) {
             $conn = array_pop($this->available);
-            if ($conn->isConnected()) {
+            $id = spl_object_id($conn);
+            if ($conn->isConnected() && isset($this->pool[$id])) {
+                $this->leased[$id] = true;
+                $this->attachRelease($conn);
                 return $conn;
             }
-            $this->currentSize--;
+            $this->discard($conn);
         }
 
-        // 创建新连接
-        if ($this->currentSize < $this->maxSize) {
-            $conn = $this->createConnection();
-            $this->currentSize++;
-            return $conn;
+        if ($this->currentSize >= $this->maxSize) {
+            throw new \RuntimeException('Redis pool exhausted');
         }
 
-        // 等待连接释放
-        $start = microtime(true);
-        while (microtime(true) - $start < $this->waitTimeout) {
-            if (!empty($this->available)) {
-                $conn = array_pop($this->available);
-                if ($conn->isConnected()) {
-                    return $conn;
-                }
-                $this->currentSize--;
-            }
-            usleep(10000); // 10ms
-        }
-
-        throw new \RuntimeException('Redis pool exhausted, cannot get connection within timeout');
-    }
-
-    /**
-     * 归还连接
-     */
-    public function put(RedisInterface $conn): void
-    {
-        if ($conn->isConnected()) {
-            $this->available[] = $conn;
-        } else {
-            $this->currentSize--;
-        }
-    }
-
-    /**
-     * 创建新连接
-     */
-    protected function createConnection(): RedisConnection
-    {
-        $conn = new RedisConnection($this->config);
-        $conn->connect(
-            $this->config['host'] ?? '127.0.0.1',
-            $this->config['port'] ?? 6379,
-            $this->config['timeout'] ?? 2.0
-        );
+        $conn = $this->createConnection();
+        $id = spl_object_id($conn);
+        $this->pool[$id] = $conn;
+        $this->currentSize++;
+        $this->leased[$id] = true;
+        $this->attachRelease($conn);
         return $conn;
     }
 
-    /**
-     * 获取池状态
-     */
+    public function put(RedisInterface $conn): void
+    {
+        $id = spl_object_id($conn);
+        if (!isset($this->pool[$id], $this->leased[$id])) {
+            return;
+        }
+
+        unset($this->leased[$id]);
+        $conn->setReleaseCallback(null);
+
+        if ($conn->isConnected()) {
+            $this->available[] = $conn;
+            return;
+        }
+
+        $this->discard($conn);
+    }
+
+    protected function createConnection(): RedisConnection
+    {
+        $conn = new RedisConnection($this->config);
+        if (!$conn->connect(
+            $this->config['host'] ?? '127.0.0.1',
+            (int)($this->config['port'] ?? 6379),
+            (float)($this->config['timeout'] ?? 2.0)
+        )) {
+            throw new \RuntimeException('Redis connection failed');
+        }
+        return $conn;
+    }
+
     public function getStatus(): array
     {
         return [
             'max_size' => $this->maxSize,
             'current_size' => $this->currentSize,
             'available' => count($this->available),
-            'in_use' => $this->currentSize - count($this->available),
+            'in_use' => count($this->leased),
         ];
     }
 
-    /**
-     * 关闭所有连接
-     */
     public function destroy(): void
     {
         foreach ($this->pool as $conn) {
-            $conn->disconnect();
-        }
-        foreach ($this->available as $conn) {
+            $conn->setReleaseCallback(null);
             $conn->disconnect();
         }
         $this->pool = [];
         $this->available = [];
+        $this->leased = [];
         $this->currentSize = 0;
+    }
+
+    protected function attachRelease(RedisInterface $conn): void
+    {
+        $id = spl_object_id($conn);
+        $pool = \WeakReference::create($this);
+        $conn->setReleaseCallback(function (RedisInterface $released) use ($pool, $id): void {
+            $owner = $pool->get();
+            if ($owner !== null && spl_object_id($released) === $id) {
+                $owner->put($released);
+            }
+        });
+    }
+
+    protected function discard(RedisInterface $conn): void
+    {
+        $id = spl_object_id($conn);
+        if (!isset($this->pool[$id])) {
+            return;
+        }
+        unset($this->leased[$id], $this->pool[$id]);
+        $conn->setReleaseCallback(null);
+        $conn->disconnect();
+        $this->currentSize = max(0, $this->currentSize - 1);
     }
 }

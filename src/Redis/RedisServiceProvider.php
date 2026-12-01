@@ -23,12 +23,12 @@
  */
 namespace BoxPHP\Redis\Redis;
 
-use BoxPHP\Core\Container\Container;
+use BoxPHP\Core\Container\BoxContainerInterface;
 use BoxPHP\Core\Container\ServiceProviderInterface;
 
 class RedisServiceProvider implements ServiceProviderInterface
 {
-    public function register(Container $container): void
+    public function register(BoxContainerInterface $container): void
     {
         $container->singleton('redis.config', function () use ($container) {
             return $container->make('config')->get('redis', [

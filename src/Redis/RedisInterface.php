@@ -28,6 +28,8 @@ interface RedisInterface
     public function connect(string $host, int $port, float $timeout = 0): bool;
     public function disconnect(): void;
     public function isConnected(): bool;
+    public function setReleaseCallback(?\Closure $callback): void;
+    public function release(): void;
 
     public function get(string $key): mixed;
     public function set(string $key, mixed $value, int $ttl = 0): bool;
@@ -47,6 +49,12 @@ interface RedisInterface
     public function rPop(string $key): mixed;
     public function lLen(string $key): int;
     public function lRange(string $key, int $start, int $stop): array;
+    public function lRem(string $key, mixed $value, int $count = 0): int;
+    public function rPopLPush(string $source, string $destination): mixed;
+
+    public function zAdd(string $key, int|float $score, mixed $member): int;
+    public function zRangeByScore(string $key, string $min, string $max, array $options = []): array;
+    public function zRem(string $key, mixed ...$members): int;
 
     public function sAdd(string $key, mixed ...$members): int;
     public function sMembers(string $key): array;

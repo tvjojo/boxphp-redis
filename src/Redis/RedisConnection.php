@@ -23,7 +23,7 @@
  */
 namespace BoxPHP\Redis\Redis;
 
-class RedisConnection implements RedisInterface
+class RedisConnection implements RedisInterface, PubSubInterface
 {
     protected ?\Redis $redis = null;
     protected string $host = '127.0.0.1';
@@ -32,6 +32,7 @@ class RedisConnection implements RedisInterface
     protected int $database = 0;
     protected float $timeout = 2.0;
     protected bool $connected = false;
+    protected ?\Closure $releaseCallback = null;
 
     public function __construct(array $config = [])
     {
@@ -48,19 +49,25 @@ class RedisConnection implements RedisInterface
 
     public function connect(string $host, int $port, float $timeout = 0): bool
     {
-        $this->redis = new \Redis();
-        $result = $this->redis->connect($host ?: $this->host, $port ?: $this->port, $timeout ?: $this->timeout);
+        $this->disconnect();
+        try {
+            $this->redis = new \Redis();
+            $this->redis->connect($host ?: $this->host, $port ?: $this->port, $timeout ?: $this->timeout);
+            $this->redis->setOption(\Redis::OPT_READ_TIMEOUT, $this->timeout);
 
-        if ($result && $this->password !== '') {
-            $result = $this->redis->auth($this->password);
+            if ($this->password !== '' && !$this->redis->auth($this->password)) {
+                throw new \RuntimeException('Redis authentication failed');
+            }
+            if ($this->database > 0 && !$this->redis->select($this->database)) {
+                throw new \RuntimeException('Redis database selection failed');
+            }
+
+            $this->connected = true;
+            return true;
+        } catch (\Throwable) {
+            $this->disconnect();
+            return false;
         }
-
-        if ($result && $this->database > 0) {
-            $this->redis->select($this->database);
-        }
-
-        $this->connected = $result;
-        return $result;
     }
 
     public function disconnect(): void
@@ -100,13 +107,11 @@ class RedisConnection implements RedisInterface
     public function set(string $key, mixed $value, int $ttl = 0): bool
     {
         $this->ensureConnected();
-        $encoded = is_array($value) || is_object($value) ? json_encode($value) : $value;
+        $encoded = is_array($value) || is_object($value) ? json_encode($value, JSON_THROW_ON_ERROR) : $value;
         if ($ttl > 0) {
-            $this->redis->setex($key, $ttl, $encoded);
-        } else {
-            $this->redis->set($key, $encoded);
+            return (bool)$this->redis->setex($key, $ttl, $encoded);
         }
-        return true;
+        return (bool)$this->redis->set($key, $encoded);
     }
 
     public function del(string ...$keys): int
@@ -199,6 +204,18 @@ class RedisConnection implements RedisInterface
         return $this->redis->lRange($key, $start, $stop);
     }
 
+    public function lRem(string $key, mixed $value, int $count = 0): int
+    {
+        $this->ensureConnected();
+        return $this->redis->lRem($key, $value, $count);
+    }
+
+    public function rPopLPush(string $source, string $destination): mixed
+    {
+        $this->ensureConnected();
+        return $this->redis->rPopLPush($source, $destination);
+    }
+
     // ===== Set =====
 
     public function sAdd(string $key, mixed ...$members): int
@@ -218,6 +235,28 @@ class RedisConnection implements RedisInterface
     {
         $this->ensureConnected();
         return $this->redis->sRem($key, ...$members);
+    }
+
+    // ===== Sorted Set =====
+
+    public function zAdd(string $key, int|float $score, mixed $member): int
+    {
+        $this->ensureConnected();
+        $encoded = is_array($member) || is_object($member) ? json_encode($member, JSON_THROW_ON_ERROR) : $member;
+        return $this->redis->zAdd($key, $score, $encoded);
+    }
+
+    public function zRangeByScore(string $key, string $min, string $max, array $options = []): array
+    {
+        $this->ensureConnected();
+        return $this->redis->zRangeByScore($key, $min, $max, $options);
+    }
+
+    public function zRem(string $key, mixed ...$members): int
+    {
+        $this->ensureConnected();
+        $encoded = array_map(fn($value) => is_array($value) || is_object($value) ? json_encode($value, JSON_THROW_ON_ERROR) : $value, $members);
+        return $this->redis->zRem($key, ...$encoded);
     }
 
     // ===== Counter =====
@@ -277,6 +316,14 @@ class RedisConnection implements RedisInterface
         $this->redis->discard();
     }
 
+    // ===== Pub/Sub =====
+
+    public function publish(string $channel, string $message): int
+    {
+        $this->ensureConnected();
+        return (int)$this->redis->publish($channel, $message);
+    }
+
     // ===== Utility =====
 
     public function ping(): bool
@@ -302,5 +349,29 @@ class RedisConnection implements RedisInterface
     {
         $this->ensureConnected();
         return $this->redis->flushDB();
+    }
+
+    public function setReleaseCallback(?\Closure $callback): void
+    {
+        $this->releaseCallback = $callback;
+    }
+
+    public function release(): void
+    {
+        $callback = $this->releaseCallback;
+        $this->releaseCallback = null;
+        if ($callback !== null) {
+            $callback($this);
+        }
+    }
+
+    public function __destruct()
+    {
+        if ($this->releaseCallback !== null) {
+            try {
+                $this->release();
+            } catch (\Throwable) {
+            }
+        }
     }
 }

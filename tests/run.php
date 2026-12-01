@@ -16,7 +16,9 @@ try {
     // 使用匿名类模拟 Redis
     $redis = new class implements RedisInterface {
         private array $data = [];
+        private array $zsets = [];
         private bool $connected = false;
+        private ?\Closure $releaseCallback = null;
         
         public function connect(string $host, int $port, float $timeout = 0): bool {
             $this->connected = true;
@@ -24,6 +26,14 @@ try {
         }
         public function disconnect(): void { $this->connected = false; }
         public function isConnected(): bool { return $this->connected; }
+        public function setReleaseCallback(?\Closure $callback): void { $this->releaseCallback = $callback; }
+        public function release(): void {
+            $callback = $this->releaseCallback;
+            $this->releaseCallback = null;
+            if ($callback !== null) {
+                $callback($this);
+            }
+        }
         
         public function get(string $key): mixed { return $this->data[$key] ?? null; }
         public function set(string $key, mixed $value, int $ttl = 0): bool {
@@ -63,7 +73,74 @@ try {
         public function lPop(string $key): mixed { return array_shift($this->data[$key]); }
         public function rPop(string $key): mixed { return array_pop($this->data[$key]); }
         public function lLen(string $key): int { return count($this->data[$key] ?? []); }
-        public function lRange(string $key, int $start, int $stop): array { return $this->data[$key] ?? []; }
+        public function lRange(string $key, int $start, int $stop): array {
+            $items = $this->data[$key] ?? [];
+            if ($start < 0) {
+                $start = max(0, count($items) + $start);
+            }
+            if ($stop < 0) {
+                $stop = count($items) + $stop;
+            }
+            return array_slice($items, $start, max(0, $stop - $start + 1));
+        }
+        public function lRem(string $key, mixed $value, int $count = 0): int {
+            $items = $this->data[$key] ?? [];
+            $indexes = [];
+            foreach ($items as $index => $item) {
+                if ($item === $value) {
+                    $indexes[] = $index;
+                }
+            }
+            if ($count < 0) {
+                $indexes = array_slice(array_reverse($indexes), 0, -$count);
+            } elseif ($count > 0) {
+                $indexes = array_slice($indexes, 0, $count);
+            }
+            foreach ($indexes as $index) {
+                unset($items[$index]);
+            }
+            $this->data[$key] = array_values($items);
+            return count($indexes);
+        }
+        public function rPopLPush(string $source, string $destination): mixed {
+            $value = $this->rPop($source);
+            if ($value === false) {
+                return false;
+            }
+            $this->rPush($destination, $value);
+            return $value;
+        }
+
+        public function zAdd(string $key, int|float $score, mixed $member): int {
+            $existed = isset($this->zsets[$key][$member]);
+            $this->zsets[$key][$member] = (float)$score;
+            return $existed ? 0 : 1;
+        }
+        public function zRangeByScore(string $key, string $min, string $max, array $options = []): array {
+            $entries = $this->zsets[$key] ?? [];
+            $filtered = [];
+            foreach ($entries as $member => $score) {
+                if (($min === '-inf' || $score >= (float)$min) && ($max === '+inf' || $score <= (float)$max)) {
+                    $filtered[$member] = $score;
+                }
+            }
+            asort($filtered);
+            $members = array_keys($filtered);
+            if (isset($options['limit'])) {
+                $members = array_slice($members, (int)$options['limit'][0], (int)$options['limit'][1]);
+            }
+            return $members;
+        }
+        public function zRem(string $key, mixed ...$members): int {
+            $removed = 0;
+            foreach ($members as $member) {
+                if (isset($this->zsets[$key][$member])) {
+                    unset($this->zsets[$key][$member]);
+                    $removed++;
+                }
+            }
+            return $removed;
+        }
         
         public function sAdd(string $key, mixed ...$members): int { return 0; }
         public function sMembers(string $key): array { return []; }
@@ -131,11 +208,64 @@ try {
     assert($redis->lPop('queue') === 'task2');
     assert($redis->rPop('queue') === 'task1');
     
+    // List reliability primitives
+    $redis->rPush('reliable', 'a', 'b', 'c');
+    assert($redis->lRem('reliable', 'b', 1) === 1);
+    assert($redis->rPopLPush('reliable', 'processing') === 'c');
+    assert($redis->lRange('processing', 0, -1) === ['c']);
+    assert($redis->lRem('processing', 'c', 1) === 1);
+
+    // Sorted set primitives
+    assert($redis->zAdd('delayed', 10, 'a') === 1);
+    assert($redis->zAdd('delayed', 20, 'b') === 1);
+    assert($redis->zRangeByScore('delayed', '-inf', '15') === ['a']);
+    assert($redis->zRem('delayed', 'a') === 1);
+
+    $released = false;
+    $redis->setReleaseCallback(function () use (&$released) { $released = true; });
+    $redis->release();
+    assert($released === true);
+
     // Disconnect
     $redis->disconnect();
     assert($redis->isConnected() === false);
     
     echo "   ✓ All Redis interface tests passed\n";
+    $passed++;
+} catch (\Throwable $e) {
+    echo "   ✗ Failed: " . $e->getMessage() . "\n";
+    $failed++;
+}
+
+// Test 2: Redis broadcast driver
+echo "2. Redis broadcast driver\n";
+try {
+    $published = [];
+    $pubsub = new class($published) implements \BoxPHP\Redis\Redis\PubSubInterface {
+        public function __construct(public array &$published) {}
+        public function publish(string $channel, string $message): int
+        {
+            $this->published[] = [$channel, $message];
+            return 1;
+        }
+    };
+
+    $driver = new \BoxPHP\Redis\Broadcast\RedisBroadcastDriver($pubsub, 'boxphp_test');
+    $driver->publish('posts.7', ['type' => 'comment.created', 'id' => 12]);
+    assert($published[0][0] === 'boxphp_test:posts.7');
+    $decoded = json_decode($published[0][1], true, 512, JSON_THROW_ON_ERROR);
+    assert($decoded['channel'] === 'posts.7');
+    assert($decoded['payload']['id'] === 12);
+
+    $rejected = false;
+    try {
+        $driver->publish("bad\r\nchannel", []);
+    } catch (\InvalidArgumentException) {
+        $rejected = true;
+    }
+    assert($rejected);
+
+    echo "   ✓ Redis broadcast driver tests passed\n";
     $passed++;
 } catch (\Throwable $e) {
     echo "   ✗ Failed: " . $e->getMessage() . "\n";
